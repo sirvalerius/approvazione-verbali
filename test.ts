@@ -82,6 +82,8 @@ async function main() {
   const { diffRighe } = await import("./app");
   assert.deepEqual(diffRighe("a\nb\nc", "a\nB\nc\nd").map((r) => r.segno + r.riga), [" a", "-b", "+B", " c", "+d"]);
   assert.deepEqual(diffRighe("", "x").map((r) => r.segno + r.riga), ["+x"]);
+  const lungo = "r\n".repeat(3000);
+  assert.equal(diffRighe(lungo, lungo).filter((r) => r.segno === " ").length, 0); // testi enormi: niente tabella LCS
   const salva = async (cookie: string, base: number, testo: string, messaggio = "modifica") =>
     (await chiama(cookie, "/pratiche/1/testo", { method: "POST", body: new URLSearchParams({ base: String(base), testo, messaggio }) })).status;
   assert.equal(await salva(sogei, 2, "Riga uno\nRiga due"), 303); // v3

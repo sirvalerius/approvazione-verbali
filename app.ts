@@ -212,7 +212,11 @@ function nuovaVersione(u: User, praticaId: number | bigint, m: Modifica) {
 export function diffRighe(a: string, b: string): { segno: " " | "+" | "-"; riga: string }[] {
   const righe = (s: string) => (s === "" ? [] : s.split("\n"));
   const x = righe(a), y = righe(b);
-  const L = Array.from({ length: x.length + 1 }, () => new Array<number>(y.length + 1).fill(0));
+  // ponytail: la tabella LCS è O(n·m); oltre 4M celle niente allineamento, tutto rimosso + tutto aggiunto.
+  // Algoritmo di Myers (libreria `diff`) se servissero confronti fini su testi molto lunghi.
+  if (x.length * y.length > 4e6)
+    return [...x.map((riga) => ({ segno: "-" as const, riga })), ...y.map((riga) => ({ segno: "+" as const, riga }))];
+  const L =Array.from({ length: x.length + 1 }, () => new Array<number>(y.length + 1).fill(0));
   for (let i = x.length - 1; i >= 0; i--)
     for (let j = y.length - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
   const out: { segno: " " | "+" | "-"; riga: string }[] = [];
