@@ -78,6 +78,26 @@ async function main() {
   assert.equal(await (await chiama(adm, "/file/2")).text(), v2);
   assert.equal((await chiama(adm, "/pratiche/999")).status, 404);
 
+  // testo con revisioni in stile git
+  const { diffRighe } = await import("./app");
+  assert.deepEqual(diffRighe("a\nb\nc", "a\nB\nc\nd").map((r) => r.segno + r.riga), [" a", "-b", "+B", " c", "+d"]);
+  assert.deepEqual(diffRighe("", "x").map((r) => r.segno + r.riga), ["+x"]);
+  const salva = async (cookie: string, base: number, testo: string, messaggio = "modifica") =>
+    (await chiama(cookie, "/pratiche/1/testo", { method: "POST", body: new URLSearchParams({ base: String(base), testo, messaggio }) })).status;
+  assert.equal(await salva(sogei, 2, "Riga uno\nRiga due"), 303); // v3
+  assert.equal(await statoInLista(adm), "IN APPROVAZIONE"); // modificare il testo fa decadere le approvazioni
+  assert.equal(await salva(adm, 2, "testo scritto partendo dalla v2"), 409); // conflitto: base superata
+  assert.equal(await salva(adm, 3, "Riga uno\nRiga due"), 400); // nessuna modifica
+  assert.equal(await salva(adm, 3, "Riga uno\nRiga 2", ""), 400); // messaggio obbligatorio
+  assert.equal(await salva(adm, 3, "Riga uno\nRiga 2", "corretto <b>numero</b>"), 303); // v4
+  const diff = await (await chiama(adm, "/pratiche/1/diff/4")).text();
+  assert.ok(diff.includes("- Riga due") && diff.includes("+ Riga 2") && diff.includes("corretto &#60;b&#62;"), "diff della revisione");
+  assert.equal(await (await chiama(adm, "/file/4")).text(), v2); // gli allegati seguono le revisioni di solo testo
+  const shaDi = (pagina: string, etich: string) => new RegExp(`${etich} <code>([0-9a-f]{64})`).exec(pagina)?.[1];
+  const diff3 = await (await chiama(adm, "/pratiche/1/diff/3")).text();
+  assert.equal(shaDi(diff, "precedente"), shaDi(diff3, "commit")); // catena: ogni commit punta al precedente
+  assert.equal((await chiama(adm, "/pratiche/1/diff/99")).status, 404);
+
   server.close();
   console.log("ok");
 }

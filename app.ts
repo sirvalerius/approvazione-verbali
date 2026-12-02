@@ -50,6 +50,12 @@ CREATE TABLE IF NOT EXISTS audit(
   id INTEGER PRIMARY KEY, il TEXT NOT NULL DEFAULT (datetime('now')), tid TEXT NOT NULL,
   oid TEXT NOT NULL, nome TEXT NOT NULL, azione TEXT NOT NULL, pratica_id INTEGER NOT NULL,
   dettaglio TEXT NOT NULL);
+-- Storia in stile git: una revisione (commit) per versione. sha copre testo, file e sha della
+-- revisione precedente: alterare una revisione passata rompe la catena di tutte le successive.
+CREATE TABLE IF NOT EXISTS revisioni(
+  pratica_id INTEGER NOT NULL, versione INTEGER NOT NULL, parent_sha TEXT NOT NULL, sha TEXT NOT NULL,
+  testo TEXT NOT NULL, messaggio TEXT NOT NULL, tid TEXT NOT NULL, oid TEXT NOT NULL, nome TEXT NOT NULL,
+  il TEXT NOT NULL DEFAULT (datetime('now')), PRIMARY KEY(pratica_id, versione));
 `);
 const ESITI = `COALESCE((SELECT group_concat(esito) FROM approvazioni a
                WHERE a.pratica_id=p.id AND a.versione=p.versione),'') AS esiti`;
@@ -59,6 +65,9 @@ type Documento = { id: number; nome: string; sha256: string };
 type Approvazione = { tid: string; nome: string; esito: string; commento: string; il: string };
 type Audit = { il: string; tid: string; nome: string; azione: string; dettaglio: string };
 type FileCaricato = { nome: string; sha: string };
+type Revisione = { versione: number; parent_sha: string; sha: string; testo: string; messaggio: string; tid: string; nome: string; il: string };
+/** Una modifica: nuovo testo e/o nuovi file. Ciò che manca viene ereditato dalla revisione precedente. */
+type Modifica = { testo?: string; files?: FileCaricato[]; messaggio: string; base?: string };
 
 class HttpError extends Error {
   constructor(readonly status: number, messaggio = "") {
@@ -169,17 +178,53 @@ function salvaUpload(req: Request): FileCaricato[] {
     writeFileSync(join(DATA, "files", sha), f.buffer);
     files.push({ nome, sha });
   }
-  if (!files.length) throw new HttpError(400, "Serve almeno un file");
   return files;
 }
 
-function nuovaVersione(u: User, praticaId: number | bigint, files: FileCaricato[]) {
-  const riga = db.prepare("UPDATE pratiche SET versione=versione+1 WHERE id=? RETURNING versione").get(praticaId) as { versione: number } | undefined;
-  if (!riga) throw new HttpError(404, "Non trovato");
-  for (const { nome, sha } of files) {
-    db.prepare("INSERT INTO documenti(pratica_id,versione,nome,sha256) VALUES(?,?,?,?)").run(praticaId, riga.versione, nome, sha);
-    audit(u, "CARICAMENTO", praticaId, `v${riga.versione} ${nome} sha256=${sha}`);
+const sha256 = (s: string) => createHash("sha256").update(s).digest("hex");
+const testoDa = (v: unknown) => String(v ?? "").replace(/\r\n/g, "\n").trim();
+
+/** Crea la revisione successiva (un "commit"). Da chiamare dentro una transazione. */
+function nuovaVersione(u: User, praticaId: number | bigint, m: Modifica) {
+  const p = db.prepare("SELECT versione FROM pratiche WHERE id=?").get(praticaId) as { versione: number } | undefined;
+  if (!p) throw new HttpError(404, "Non trovato");
+  // ponytail: storia lineare con blocco ottimistico, niente rami né merge automatico;
+  // merge a tre vie se i conflitti diventano frequenti.
+  if (m.base !== undefined && m.base !== String(p.versione))
+    throw new HttpError(409, "Qualcun altro ha salvato una nuova versione nel frattempo: ricarica la pagina e riapplica le tue modifiche");
+  const prec = db.prepare("SELECT sha, testo FROM revisioni WHERE pratica_id=? AND versione=?").get(praticaId, p.versione) as { sha: string; testo: string } | undefined;
+  const precFiles = db.prepare("SELECT nome, sha256 AS sha FROM documenti WHERE pratica_id=? AND versione=?").all(praticaId, p.versione) as FileCaricato[];
+  const testo = m.testo ?? prec?.testo ?? "";
+  const files = m.files ?? precFiles;
+  if (!testo && !files.length) throw new HttpError(400, "Serve un testo o almeno un file");
+  if (prec && m.files === undefined && testo === prec.testo) throw new HttpError(400, "Nessuna modifica da salvare");
+  const v = p.versione + 1;
+  const parent = prec?.sha ?? "";
+  const sha = sha256(JSON.stringify([parent, testo, files.map((f) => [f.sha, f.nome]).sort()]));
+  db.prepare("UPDATE pratiche SET versione=? WHERE id=?").run(v, praticaId);
+  db.prepare("INSERT INTO revisioni(pratica_id,versione,parent_sha,sha,testo,messaggio,tid,oid,nome) VALUES(?,?,?,?,?,?,?,?,?)")
+    .run(praticaId, v, parent, sha, testo, m.messaggio, u.tid, u.oid, u.nome);
+  for (const f of files) db.prepare("INSERT INTO documenti(pratica_id,versione,nome,sha256) VALUES(?,?,?,?)").run(praticaId, v, f.nome, f.sha);
+  audit(u, "REVISIONE", praticaId, `v${v} commit=${sha} ${m.messaggio}`);
+}
+
+/** Diff per righe (LCS). ponytail: O(n·m) in memoria, adatto a un verbale; libreria `diff` se i testi crescono. */
+export function diffRighe(a: string, b: string): { segno: " " | "+" | "-"; riga: string }[] {
+  const righe = (s: string) => (s === "" ? [] : s.split("\n"));
+  const x = righe(a), y = righe(b);
+  const L = Array.from({ length: x.length + 1 }, () => new Array<number>(y.length + 1).fill(0));
+  for (let i = x.length - 1; i >= 0; i--)
+    for (let j = y.length - 1; j >= 0; j--) L[i][j] = x[i] === y[j] ? L[i + 1][j + 1] + 1 : Math.max(L[i + 1][j], L[i][j + 1]);
+  const out: { segno: " " | "+" | "-"; riga: string }[] = [];
+  let i = 0, j = 0;
+  while (i < x.length && j < y.length) {
+    if (x[i] === y[j]) out.push({ segno: " ", riga: x[i++] }), j++;
+    else if (L[i + 1][j] >= L[i][j + 1]) out.push({ segno: "-", riga: x[i++] });
+    else out.push({ segno: "+", riga: y[j++] });
   }
+  while (i < x.length) out.push({ segno: "-", riga: x[i++] });
+  while (j < y.length) out.push({ segno: "+", riga: y[j++] });
+  return out;
 }
 
 function idDa(req: Request): number {
@@ -200,8 +245,9 @@ app.get("/", (_req, res) => {
     <form method=post action="/pratiche" enctype="multipart/form-data">
     <label>Codice <input name=codice required placeholder="ADM196-04-0B"></label>
     <label>Titolo <input name=titolo required></label>
-    <label>Descrizione <textarea name=descrizione rows=3></textarea></label>
-    <label>Documenti <input type=file name=file multiple required></label>
+    <label>Descrizione <textarea name=descrizione rows=2></textarea></label>
+    <label>Testo del documento (modificabile poi da tutti, con storia delle revisioni) <textarea name=testo rows=8></textarea></label>
+    <label>Allegati <input type=file name=file multiple></label>
     <button>Crea e invia in approvazione</button></form>`));
 });
 
@@ -211,21 +257,52 @@ app.post("/pratiche", upload, (req, res) => {
   const titolo = String(req.body?.titolo ?? "").trim();
   if (!codice || !titolo) throw new HttpError(400, "Codice e titolo sono obbligatori");
   const files = salvaUpload(req);
+  if (!files.length && !testoDa(req.body.testo)) throw new HttpError(400, "Serve un testo o almeno un file");
   const id = db.transaction(() => {
     const id = db.prepare("INSERT INTO pratiche(codice,titolo,descrizione,creata_da) VALUES(?,?,?,?)")
       .run(codice, titolo, String(req.body.descrizione ?? "").trim(), u.nome).lastInsertRowid;
     audit(u, "CREAZIONE", id, "");
-    nuovaVersione(u, id, files);
+    nuovaVersione(u, id, { testo: testoDa(req.body.testo), files, messaggio: "Prima versione" });
     return id;
   })();
   res.redirect(303, `/pratiche/${id}`);
 });
 
+// Nuovi allegati: sostituiscono quelli della revisione precedente, il testo resta.
 app.post("/pratiche/:id/versioni", upload, (req, res) => {
   const id = idDa(req);
   const files = salvaUpload(req);
-  db.transaction(() => nuovaVersione(utente(res), id, files))();
+  if (!files.length) throw new HttpError(400, "Serve almeno un file");
+  const messaggio = testoDa(req.body?.messaggio) || "Nuovi allegati";
+  db.transaction(() => nuovaVersione(utente(res), id, { files, messaggio, base: req.body?.base }))();
   res.redirect(303, `/pratiche/${id}`);
+});
+
+// Modifica del testo: una nuova revisione con messaggio obbligatorio, come un commit.
+app.post("/pratiche/:id/testo", (req, res) => {
+  const id = idDa(req);
+  const messaggio = testoDa(req.body?.messaggio);
+  if (!messaggio) throw new HttpError(400, "Descrivi la modifica");
+  db.transaction(() => nuovaVersione(utente(res), id, { testo: testoDa(req.body?.testo), messaggio, base: String(req.body?.base ?? "") }))();
+  res.redirect(303, `/pratiche/${id}`);
+});
+
+app.get("/pratiche/:id/diff/:v", (req, res) => {
+  const id = idDa(req);
+  const v = Number(req.params.v);
+  const rev = (n: number) => db.prepare("SELECT * FROM revisioni WHERE pratica_id=? AND versione=?").get(id, n) as Revisione | undefined;
+  const nuova = Number.isSafeInteger(v) ? rev(v) : undefined;
+  const p = db.prepare("SELECT codice FROM pratiche WHERE id=?").get(id) as { codice: string } | undefined;
+  if (!nuova || !p) throw new HttpError(404, "Non trovato");
+  const files = (n: number) => (db.prepare("SELECT nome, sha256 AS sha FROM documenti WHERE pratica_id=? AND versione=? ORDER BY nome").all(id, n) as FileCaricato[]).map((f) => `${f.nome}  ${f.sha}`).join("\n");
+  const blocco = (righe: { segno: string; riga: string }[]) =>
+    html`<pre class=diff>${righe.map((r) => html`<span class="${r.segno === "+" ? "add" : r.segno === "-" ? "del" : ""}">${r.segno} ${r.riga}\n</span>`)}</pre>`;
+  res.send(pagina(utente(res), `${p.codice} — revisione v${v}`, html`
+    <p><a href="/pratiche/${id}">← torna alla pratica</a></p>
+    <p><b>${nuova.messaggio}</b><br>${nuova.nome} (${etichetta(nuova.tid)}) · ${nuova.il} UTC<br>
+    commit <code>${nuova.sha}</code><br>precedente <code>${nuova.parent_sha || "nessuno"}</code></p>
+    <h2>Testo</h2>${blocco(diffRighe(rev(v - 1)?.testo ?? "", nuova.testo))}
+    <h2>Allegati</h2>${blocco(diffRighe(files(v - 1), files(v)))}`));
 });
 
 app.get("/pratiche/:id", (req, res) => {
@@ -236,6 +313,8 @@ app.get("/pratiche/:id", (req, res) => {
   const documenti = db.prepare("SELECT id, nome, sha256 FROM documenti WHERE pratica_id=? AND versione=?").all(id, p.versione) as Documento[];
   const decisioni = db.prepare("SELECT tid, nome, esito, commento, il FROM approvazioni WHERE pratica_id=? AND versione=?").all(id, p.versione) as Approvazione[];
   const storico = db.prepare("SELECT il, tid, nome, azione, dettaglio FROM audit WHERE pratica_id=? ORDER BY id").all(id) as Audit[];
+  const revisioni = db.prepare("SELECT * FROM revisioni WHERE pratica_id=? ORDER BY versione DESC").all(id) as Revisione[];
+  const testo = revisioni[0]?.testo ?? "";
   const s = stato(p.esiti);
   const t = etichetta(u.tid);
 
@@ -251,14 +330,22 @@ app.get("/pratiche/:id", (req, res) => {
   res.send(pagina(u, `${p.codice} — ${p.titolo}`, html`
     <p>${p.descrizione}</p>
     <p>Creata da ${p.creata_da} il ${p.creata_il} UTC · versione ${p.versione} · <span class="s ${s}">${s}</span></p>
-    <h2>Documenti (v${p.versione})</h2><table><tr><th>File<th>SHA-256
+    <h2>Testo (v${p.versione})</h2>
+    <form method=post action="/pratiche/${id}/testo" style="max-width:none"><input type=hidden name=base value="${p.versione}">
+    <textarea name=testo rows=14>${testo}</textarea>
+    <label>Cosa hai cambiato (obbligatorio) <input name=messaggio required></label>
+    <button>Salva come nuova revisione</button></form>
+    <p>Salvare crea una nuova versione e azzera le decisioni. Se nel frattempo qualcun altro ha salvato, il salvataggio viene rifiutato.</p>
+    <h2>Revisioni</h2><table><tr><th>Versione<th>Commit<th>Chi<th>Modifica<th>Quando (UTC)
+    ${revisioni.map((r) => html`<tr><td><a href="/pratiche/${id}/diff/${r.versione}">v${r.versione}</a><td><code>${r.sha.slice(0, 10)}</code><td>${r.nome} (${etichetta(r.tid)})<td>${r.messaggio}<td>${r.il}`)}</table>
+    <h2>Allegati (v${p.versione})</h2><table><tr><th>File<th>SHA-256
     ${documenti.map((d) => html`<tr><td><a href="/file/${d.id}">${d.nome}</a><td><code>${d.sha256}</code>`)}</table>
     <h2>Decisioni sulla v${p.versione}</h2><table><tr><th>Tenant<th>Chi<th>Esito<th>Commento<th>Quando (UTC)
     ${decisioni.map((d) => html`<tr><td>${etichetta(d.tid)}<td>${d.nome}<td class="s ${d.esito}">${d.esito}<td>${d.commento}<td>${d.il}`)}</table>
     ${decisione}
-    <h2>Nuova versione</h2><p>Sostituisce tutti i documenti e azzera le decisioni.</p>
-    <form method=post action="/pratiche/${id}/versioni" enctype="multipart/form-data">
-    <input type=file name=file multiple required><button>Carica nuova versione</button></form>
+    <h2>Nuovi allegati</h2><p>Sostituiscono tutti gli allegati, creano una nuova versione e azzerano le decisioni. Il testo resta.</p>
+    <form method=post action="/pratiche/${id}/versioni" enctype="multipart/form-data"><input type=hidden name=base value="${p.versione}">
+    <input type=file name=file multiple required><button>Carica nuovi allegati</button></form>
     <h2>Storico</h2><table><tr><th>Quando (UTC)<th>Chi<th>Azione<th>Dettaglio
     ${storico.map((a) => html`<tr><td>${a.il}<td>${a.nome} (${etichetta(a.tid)})<td>${a.azione}<td>${a.dettaglio}`)}</table>`));
 });
@@ -275,7 +362,7 @@ app.post("/pratiche/:id/decisione", (req, res) => {
     const p = db.prepare("SELECT versione FROM pratiche WHERE id=?").get(id) as { versione: number } | undefined;
     if (!p) throw new HttpError(404, "Non trovato");
     if (String(p.versione) !== String(req.body.versione)) throw new HttpError(409, "La pratica ha una nuova versione: ricarica la pagina");
-    const hash = (db.prepare("SELECT sha256 FROM documenti WHERE pratica_id=? AND versione=?").all(id, p.versione) as Documento[]).map((d) => d.sha256).join(" ");
+    const commit = (db.prepare("SELECT sha FROM revisioni WHERE pratica_id=? AND versione=?").get(id, p.versione) as { sha: string } | undefined)?.sha ?? "";
     try {
       db.prepare("INSERT INTO approvazioni(pratica_id,versione,tid,oid,nome,esito,commento) VALUES(?,?,?,?,?,?,?)")
         .run(id, p.versione, u.tid, u.oid, u.nome, esito, commento);
@@ -284,7 +371,7 @@ app.post("/pratiche/:id/decisione", (req, res) => {
         throw new HttpError(409, "Il tuo tenant ha già registrato una decisione su questa versione");
       throw e;
     }
-    audit(u, esito, id, `v${p.versione} sha256=[${hash}] ${commento}`);
+    audit(u, esito, id, `v${p.versione} commit=${commit} ${commento}`);
   })();
   res.redirect(303, `/pratiche/${id}`);
 });
@@ -335,6 +422,7 @@ form{display:grid;gap:.6rem;max-width:32rem;margin:1rem 0}
 input:not([type=checkbox]),textarea,select{font:inherit;padding:.4rem;width:100%;box-sizing:border-box}
 button{font:inherit;padding:.5rem 1rem;cursor:pointer;justify-self:start} code{font-size:.8em;word-break:break-all}
 .s{font-weight:600} .APPROVATA{color:#0a6b2d} .RIFIUTATA{color:#a4161a}
+.diff{background:#f6f6f6;padding:.6rem;overflow-x:auto;white-space:pre-wrap} .add{background:#d9f2df} .del{background:#f8d7d9}
 </style><header><a href="/"><b>Approvazione documenti ADM · Sogei</b></a>
 ${u ? html`<span>${u.nome} · ${etichetta(u.tid)}${u.approvatore ? ` · ${RUOLO}` : ""}${DEV ? html` · <a href="/login">cambia utente</a>` : ""}</span>` : ""}
 </header><h1>${titolo}</h1>${corpo}</html>`.s;
